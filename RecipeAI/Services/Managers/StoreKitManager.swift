@@ -93,7 +93,7 @@ final class StoreKitManager: ObservableObject {
                 await updateSubscriptionStatus()
 
                 // Sync with backend
-                await syncWithBackend(transaction: transaction)
+                await syncWithBackend(transaction: transaction, signedTransaction: verification.jwsRepresentation)
 
                 // Finish the transaction
                 await transaction.finish()
@@ -168,6 +168,7 @@ final class StoreKitManager: ObservableObject {
 
         // Step 2: Get the most recent active transaction from entitlements
         var mostRecentTransaction: Transaction?
+        var mostRecentSignedTransaction: String?
         var isAutoRenewing = true
 
         for await result in Transaction.currentEntitlements {
@@ -177,6 +178,7 @@ final class StoreKitManager: ObservableObject {
                 // Keep the most recently purchased transaction (handles plan switches)
                 if mostRecentTransaction == nil || transaction.purchaseDate > mostRecentTransaction!.purchaseDate {
                     mostRecentTransaction = transaction
+                    mostRecentSignedTransaction = result.jwsRepresentation
                 }
             } catch {
                 // Transaction verification failed
@@ -220,8 +222,8 @@ final class StoreKitManager: ObservableObject {
         UserDefaultsManager.shared.isPremium = !purchased.isEmpty
 
         // Sync current state to backend
-        if let tx = mostRecentTransaction {
-            await syncWithBackend(transaction: tx, willAutoRenew: isAutoRenewing)
+        if let tx = mostRecentTransaction, let signed = mostRecentSignedTransaction {
+            await syncWithBackend(transaction: tx, signedTransaction: signed, willAutoRenew: isAutoRenewing)
         }
     }
 
@@ -233,7 +235,7 @@ final class StoreKitManager: ObservableObject {
                 do {
                     let transaction = try await self.checkVerified(result)
                     await self.updateSubscriptionStatus()
-                    await self.syncWithBackend(transaction: transaction)
+                    await self.syncWithBackend(transaction: transaction, signedTransaction: result.jwsRepresentation)
                     await transaction.finish()
                 } catch {
                     // Transaction verification failed
@@ -255,7 +257,10 @@ final class StoreKitManager: ObservableObject {
 
     // MARK: - Backend Sync
 
-    private func syncWithBackend(transaction: Transaction, willAutoRenew: Bool? = nil) async {
+    /// Reports a purchase to the backend. The backend trusts only
+    /// signedTransaction, the transaction as Apple signed it; the other fields
+    /// are for older backends.
+    private func syncWithBackend(transaction: Transaction, signedTransaction: String, willAutoRenew: Bool? = nil) async {
         guard let userId = UserDefaultsManager.shared.userId else { return }
 
         do {
@@ -267,7 +272,8 @@ final class StoreKitManager: ObservableObject {
                 transactionId: String(transaction.id),
                 originalTransactionId: String(transaction.originalID),
                 expiresDate: expiresMs,
-                autoRenewStatus: willAutoRenew
+                autoRenewStatus: willAutoRenew,
+                signedTransaction: signedTransaction
             )
 
             let _: AppleSubscriptionResponse = try await NetworkManager.shared.post(
@@ -320,6 +326,8 @@ struct AppleSubscriptionRequest: Codable {
     let originalTransactionId: String
     let expiresDate: Int64?
     let autoRenewStatus: Bool?
+    /// The StoreKit 2 transaction's jwsRepresentation.
+    let signedTransaction: String
 }
 
 struct AppleSubscriptionResponse: Codable {
